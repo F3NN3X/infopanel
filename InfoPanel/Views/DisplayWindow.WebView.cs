@@ -27,6 +27,16 @@ namespace InfoPanel.Views.Common
         // closes or its browser process dies, so a new panel never starts on a browser that is going away.
         private static Task<CoreWebView2Environment>? _webViewEnvironment;
         private static int _webViewCount;
+
+        // Chromium sizes its HTTP cache from free disk space, up to hundreds of MB, and a panel that polls images
+        // with cache-busting URLs fills it with entries that are never read again. Cap it; dashboard pages need far less.
+        private const long WebViewDiskCacheBytes = 100L * 1024 * 1024;
+        // The cap is a browser switch. Should a runtime ever ignore it, clear the cache once it grows well past it.
+        // Eviction lags, so a capped cache can still run over (65% over in testing): leave plenty of room.
+        private const long WebViewDiskCacheClearBytes = WebViewDiskCacheBytes * 3;
+        private static readonly TimeSpan WebViewDiskCacheCheck = TimeSpan.FromHours(1);
+        private static System.Windows.Threading.DispatcherTimer? _webViewDiskCacheTimer;
+        private static bool _webViewDiskCacheChecking;
         private string? _lastWebViewInitError;
 
         // A WebView2 runtime update only takes effect in a new browser process, and the browser exits only once
@@ -49,6 +59,9 @@ namespace InfoPanel.Views.Common
         private bool _webViewNetworkEnabled;
         // The document-created script that caps the frame rate, so a setting change can replace it.
         private string? _webViewMaxFpsScriptId;
+        // Frame rate cap updates run one at a time (start-up and a setting change can overlap); two at once would
+        // both add a script and keep only one id, leaving a cap that can never be removed.
+        private Task _webViewMaxFpsUpdate = Task.CompletedTask;
 
         public bool WebView { get; }
 
@@ -135,6 +148,7 @@ namespace InfoPanel.Views.Common
             _webViewMessage = message;
             _webViewCount++;
             _webViewWindows.Add(this);
+            StartWebViewDiskCacheCheck();
 
             ApplyWebViewBackground();
         }
@@ -145,7 +159,8 @@ namespace InfoPanel.Views.Common
             if (_webViewEnvironment is not { IsFaulted: false, IsCanceled: false })
             {
                 // The default user data folder is next to the executable, which is not writable under Program Files.
-                _webViewEnvironment = CoreWebView2Environment.CreateAsync(null, WebViewUserDataFolder);
+                var options = new CoreWebView2EnvironmentOptions($"--disk-cache-size={WebViewDiskCacheBytes}");
+                _webViewEnvironment = CoreWebView2Environment.CreateAsync(null, WebViewUserDataFolder, options);
             }
             return _webViewEnvironment;
         }
@@ -224,6 +239,10 @@ namespace InfoPanel.Views.Common
             // Nothing typed into a panel should be offered for saving or remembered.
             settings.IsGeneralAutofillEnabled = false;
             settings.IsPasswordAutosaveEnabled = false;
+            // SmartScreen looks up every navigation with Microsoft, so each reload of a refreshing panel waits on a
+            // network round trip. A panel only shows the page its profile names (or one a user clicks to in an
+            // interactive panel), it can't download files or open windows, so the check buys little here.
+            settings.IsReputationCheckingRequired = false;
 
             // Hook ProcessFailed first, so a crash during the rest of start-up is still recovered.
             core.ProcessFailed += WebView_ProcessFailed;
@@ -358,7 +377,7 @@ namespace InfoPanel.Views.Common
                 _webViewLoadRetryTimer.Tick += (_, _) =>
                 {
                     _webViewLoadRetryTimer.Stop();
-                    RefreshWebView();
+                    RefreshWebView(bypassCache: false);
                 };
             }
 
@@ -442,7 +461,9 @@ namespace InfoPanel.Views.Common
 
         /// <summary>
         /// Turns the browser cache off (or back on) for this panel's page only, so polled data and
-        /// assets that are replaced in place are always fetched fresh.
+        /// assets that are replaced in place are always fetched fresh. Service workers are bypassed too:
+        /// pages such as Home Assistant and Grafana otherwise serve their scripts from a service worker's
+        /// own cache, which the HTTP cache setting doesn't reach.
         /// </summary>
         private async Task ApplyWebViewCacheAsync()
         {
@@ -459,10 +480,12 @@ namespace InfoPanel.Views.Common
                     await core.CallDevToolsProtocolMethodAsync("Network.enable", "{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}");
                     _webViewNetworkEnabled = true;
                     await core.CallDevToolsProtocolMethodAsync("Network.setCacheDisabled", "{\"cacheDisabled\":true}");
+                    await core.CallDevToolsProtocolMethodAsync("Network.setBypassServiceWorker", "{\"bypass\":true}");
                 }
                 else
                 {
                     await core.CallDevToolsProtocolMethodAsync("Network.setCacheDisabled", "{\"cacheDisabled\":false}");
+                    await core.CallDevToolsProtocolMethodAsync("Network.setBypassServiceWorker", "{\"bypass\":false}");
                     await core.CallDevToolsProtocolMethodAsync("Network.disable", "{}");
                     _webViewNetworkEnabled = false;
                 }
@@ -477,7 +500,27 @@ namespace InfoPanel.Views.Common
         /// Installs, replaces or removes the frame rate cap to match the profile setting. It takes effect
         /// from the next page load.
         /// </summary>
-        private async Task ApplyWebViewMaxFpsAsync()
+        private Task ApplyWebViewMaxFpsAsync()
+        {
+            // Every caller runs on the dispatcher, so chaining here needs no lock.
+            _webViewMaxFpsUpdate = ApplyAfter(_webViewMaxFpsUpdate);
+            return _webViewMaxFpsUpdate;
+
+            async Task ApplyAfter(Task previous)
+            {
+                try
+                {
+                    await previous;
+                }
+                catch (Exception)
+                {
+                    // Already logged by the update that failed; this one starts from the current state.
+                }
+                await ApplyWebViewMaxFpsCoreAsync();
+            }
+        }
+
+        private async Task ApplyWebViewMaxFpsCoreAsync()
         {
             if (WebViewCore is not CoreWebView2 core) return;
 
@@ -563,8 +606,9 @@ namespace InfoPanel.Views.Common
                 _webViewRefreshTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, _dispatcher);
                 _webViewRefreshTimer.Tick += (_, _) =>
                 {
-                    // Don't reset the page while the user may be working in it.
-                    if (!Profile.WebViewInteractive) RefreshWebView();
+                    // Don't reset an interactive page while someone is working in it; it refreshes again once they leave it.
+                    if (Profile.WebViewInteractive && IsActive) return;
+                    RefreshWebView(bypassCache: false);
                 };
             }
 
@@ -606,7 +650,7 @@ namespace InfoPanel.Views.Common
 
                     _webViewDailyRefreshDay = now.Date;
                     Logger.Information("Daily reload of the web page for profile {ProfileName}", Profile.Name);
-                    RefreshWebView();
+                    RefreshWebView(bypassCache: false);
                 };
             }
 
@@ -639,14 +683,19 @@ namespace InfoPanel.Views.Common
             }
         }
 
-        /// <summary>Hard refresh: reloads the current page bypassing the cache.</summary>
-        public void RefreshWebView()
+        /// <summary>
+        /// Reloads the current page. The refresh button asks for a hard refresh that bypasses the cache. Timed
+        /// reloads (auto refresh, daily reload, load retries) revalidate it instead: the page itself is checked
+        /// with the server, and scripts, fonts and images that haven't changed come from the cache rather than
+        /// being downloaded again every few seconds.
+        /// </summary>
+        public void RefreshWebView(bool bypassCache = true)
         {
             _dispatcher.BeginInvoke(async () =>
             {
                 try
                 {
-                    await RefreshWebViewAsync();
+                    await RefreshWebViewAsync(bypassCache);
                 }
                 catch (Exception ex)
                 {
@@ -655,7 +704,7 @@ namespace InfoPanel.Views.Common
             });
         }
 
-        private async Task RefreshWebViewAsync()
+        private async Task RefreshWebViewAsync(bool bypassCache)
         {
             if (_webView == null) return;
 
@@ -676,6 +725,12 @@ namespace InfoPanel.Views.Common
 
             // Otherwise a missing core means the browser is still starting.
             if (WebViewCore is not CoreWebView2 core) return;
+
+            if (!bypassCache)
+            {
+                core.Reload();
+                return;
+            }
 
             try
             {
@@ -1037,8 +1092,76 @@ namespace InfoPanel.Views.Common
                 {
                     _webViewEnvironment = null;
                     UnwatchWebViewRuntime();
+                    _webViewDiskCacheTimer?.Stop();
                 }
             }
+        }
+
+        private static void StartWebViewDiskCacheCheck()
+        {
+            if (_webViewDiskCacheTimer == null)
+            {
+                _webViewDiskCacheTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
+                {
+                    Interval = WebViewDiskCacheCheck,
+                };
+                _webViewDiskCacheTimer.Tick += async (_, _) => await CheckWebViewDiskCacheAsync();
+            }
+
+            if (!_webViewDiskCacheTimer.IsEnabled) _webViewDiskCacheTimer.Start();
+        }
+
+        /// <summary>
+        /// The backstop for <see cref="WebViewDiskCacheBytes"/>: if the HTTP cache has grown well past the cap,
+        /// the browser isn't applying it, so clear it. All panels share one browser profile, so any core will do.
+        /// </summary>
+        private static async Task CheckWebViewDiskCacheAsync()
+        {
+            if (_webViewDiskCacheChecking) return;
+            var core = _webViewWindows.Select(window => window.WebViewCore).FirstOrDefault(core => core != null);
+            if (core == null) return;
+
+            _webViewDiskCacheChecking = true;
+            try
+            {
+                var cacheFolder = Path.Combine(core.Profile.ProfilePath, "Cache");
+                // Walking the cache folder touches thousands of files: keep it off the panels' thread.
+                var size = await Task.Run(() => GetFolderSize(cacheFolder));
+                if (size <= WebViewDiskCacheClearBytes) return;
+
+                Logger.Warning("WebView2 cache is {SizeMB:0} MB, over its {CapMB} MB cap; clearing it",
+                    size / (1024.0 * 1024), WebViewDiskCacheBytes / (1024 * 1024));
+                await core.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.DiskCache);
+            }
+            catch (Exception ex)
+            {
+                // The browser can go away mid-check; the next check tries again.
+                Logger.Debug(ex, "Failed to check the WebView2 cache size");
+            }
+            finally
+            {
+                _webViewDiskCacheChecking = false;
+            }
+        }
+
+        private static long GetFolderSize(string folder)
+        {
+            if (!Directory.Exists(folder)) return 0;
+
+            long size = 0;
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            foreach (var file in new DirectoryInfo(folder).EnumerateFiles("*", options))
+            {
+                try
+                {
+                    size += file.Length;
+                }
+                catch (IOException)
+                {
+                    // Evicted while counting.
+                }
+            }
+            return size;
         }
 
         /// <summary>
