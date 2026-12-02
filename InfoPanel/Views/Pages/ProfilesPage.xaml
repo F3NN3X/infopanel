@@ -671,7 +671,7 @@
                                                             <TextBlock
                                                                 FontSize="12"
                                                                 Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                                                Text="Auto refresh every N seconds (0 = off, minimum 5; paused while interactive)"
+                                                                Text="Auto refresh every N seconds (0 = off, minimum 5; waits while an interactive page is in use)"
                                                                 TextWrapping="Wrap" />
                                                         </ui:CardControl.Header>
                                                         <ui:NumberBox
